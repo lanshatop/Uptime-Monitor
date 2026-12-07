@@ -117,6 +117,22 @@ export async function performCheck(monitor: Monitor, env: Bindings) {
   await env.DB.prepare('INSERT INTO logs (monitor_id, status_code, latency, is_fail, reason) VALUES (?, ?, ?, ?, ?)')
     .bind(monitor.id, status, latency, isFail ? 1 : 0, reason || null).run();
 
+  // 同步维护当天的 daily_uptime 聚合行，让公开状态页可以只读这张小表，
+  // 而不必每次轮询都全表扫描 logs（免费版 D1 rows_read 额度会被迅速耗尽）。
+  // 用 UPSERT 累加，与 UTC 02:00 的 aggregateDailyUptime 全量重算保持一致。
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const ok = isFail ? 0 : 1;
+    await env.DB.prepare(`
+      INSERT INTO daily_uptime (monitor_id, date, total_checks, successful_checks, avg_latency)
+      VALUES (?, ?, 1, ?, ?)
+      ON CONFLICT(monitor_id, date) DO UPDATE SET
+        total_checks = total_checks + 1,
+        successful_checks = successful_checks + excluded.successful_checks,
+        avg_latency = CAST((avg_latency * total_checks + excluded.avg_latency) / (total_checks + 1) AS INTEGER)
+    `).bind(monitor.id, today, ok, latency).run();
+  } catch { /* daily_uptime 表尚未建立时跳过，aggregate 任务会补建 */ }
+
   if (!isFail && monitor.alert_error_rate > 0) {
     await checkErrorRateAlert(env, monitor);
   }

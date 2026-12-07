@@ -71,18 +71,24 @@ monitors.get('/public/details', async (c) => {
       "SELECT monitor_id, date, total_checks, successful_checks FROM daily_uptime WHERE date >= date('now','-90 days') ORDER BY monitor_id, date"
     ).all();
 
-    const { results: liveRows } = await c.env.DB.prepare(`
+    // D1 读取优化：原实现对 logs 做一次带 CASE WHEN 的近 30 天全表扫描
+    // （rows_read ≈ logs 总行数 ~2000），状态页每 30s 轮询一次，免费版 D1 每日
+    // 500 万行额度两天就被打爆并触发告警。
+    // 现改为只读 daily_uptime 预聚合小表（由 checkSites 每次检查实时 UPSERT，
+    // 并由 UTC 02:00 的 aggregate 任务校准），一次查询同时算出 24h/7d/30d。
+    // 24h 用「昨天+今天」两个自然日近似滚动 24 小时，展示足够准确。
+    const { results: aggRows } = await c.env.DB.prepare(`
       SELECT monitor_id,
-        SUM(CASE WHEN created_at >= datetime('now','-24 hours') THEN 1 ELSE 0 END) as t24,
-        SUM(CASE WHEN created_at >= datetime('now','-24 hours') AND is_fail=0 THEN 1 ELSE 0 END) as s24,
-        SUM(CASE WHEN created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) as t7,
-        SUM(CASE WHEN created_at >= datetime('now','-7 days') AND is_fail=0 THEN 1 ELSE 0 END) as s7,
-        COUNT(*) as t30, SUM(CASE WHEN is_fail=0 THEN 1 ELSE 0 END) as s30
-      FROM logs WHERE created_at >= datetime('now','-30 days') GROUP BY monitor_id
+        SUM(CASE WHEN date >= date('now','-1 day') THEN total_checks ELSE 0 END) as t24,
+        SUM(CASE WHEN date >= date('now','-1 day') THEN successful_checks ELSE 0 END) as s24,
+        SUM(CASE WHEN date >= date('now','-6 days') THEN total_checks ELSE 0 END) as t7,
+        SUM(CASE WHEN date >= date('now','-6 days') THEN successful_checks ELSE 0 END) as s7,
+        SUM(total_checks) as t30, SUM(successful_checks) as s30
+      FROM daily_uptime WHERE date >= date('now','-29 days') GROUP BY monitor_id
     `).all();
 
     const { results: latRows } = await c.env.DB.prepare(
-      'SELECT monitor_id, latency FROM logs WHERE is_fail=0 ORDER BY created_at DESC LIMIT 200'
+      'SELECT monitor_id, latency FROM logs WHERE is_fail=0 ORDER BY created_at DESC LIMIT 60'
     ).all();
 
     type DS = { date: string; up: number; total: number };
@@ -93,7 +99,7 @@ monitors.get('/public/details', async (c) => {
       dMap.get(id)!.push({ date: r.date as string, up: r.successful_checks as number, total: r.total_checks as number });
     }
     const sMap = new Map<number, Record<string, number>>();
-    for (const r of liveRows || []) sMap.set(r.monitor_id as number, r as Record<string, number>);
+    for (const r of aggRows || []) sMap.set(r.monitor_id as number, r as Record<string, number>);
     const lMap = new Map<number, number[]>();
     for (const r of latRows || []) {
       const id = r.monitor_id as number;
